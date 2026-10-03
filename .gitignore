@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# Your own projects: scripts, databases, exported clips
+/projects/
+*.db
+*.db-*
+verification_report.txt
+
+# Films, clips and subtitles. Only the bundled example is published.
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.m4v
+*.ts
+*.mp3
+*.wav
+*.srt
+*.vtt
+!examples/the-last-lighthouse/*
+!docs/movie-clip-finder.mp4
+
+# Keys
+.env
+.env.*
+*.key
+*.pem
+
+# Local notes and tools
+/_private/
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
