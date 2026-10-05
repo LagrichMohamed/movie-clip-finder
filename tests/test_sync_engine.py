@@ -3,34 +3,43 @@ from app.subtitles.srt_parser import SubtitleEntry
 from app.ai.provider import AIProvider, AIProviderError, SyncCandidate
 from app.sync.engine import (
     sync_beats_against_sources,
-    sync_beat_against_source,
+    sync_beats_against_one_source,
     determine_beats_to_sync,
-    derive_keywords,
     classify_confidence,
-    ensure_context_windows,
-    _select_context_windows,
+    build_full_subtitle_context,
 )
 
 
 class FakeProvider(AIProvider):
-    """Scriptable fake: responses keyed by beat narration substring, or a
-    per-source exception."""
+    """Scriptable fake: responses keyed by beat narration substring
+    (applied to every beat whose narration contains that substring), or a
+    per-source exception. Tracks how many times synchronize_beats_batch
+    was actually called, and with how many beats each time - this is what
+    proves the request-count fix."""
     def __init__(self, responses=None, fail_for_source=None):
         self.responses = responses or {}
         self.fail_for_source = fail_for_source
-        self.calls = []
+        self.batch_calls = []  # list of (source_id, [beat_indices])
 
     def create_beats(self, narration):
         return [narration]
 
-    def synchronize_beat(self, beat, source_context):
-        self.calls.append((beat.narration, source_context.source_id))
+    def synchronize_beats_batch(self, beats, source_context):
+        self.batch_calls.append((source_context.source_id, [b.beat_index for b in beats]))
         if self.fail_for_source and source_context.source_id == self.fail_for_source:
             raise AIProviderError(f"simulated failure for {source_context.source_id}")
-        for key, response in self.responses.items():
-            if key in beat.narration:
-                return response
-        return []
+
+        results = {}
+        for b in beats:
+            matched = False
+            for key, response in self.responses.items():
+                if key in b.narration:
+                    results[b.beat_index] = response
+                    matched = True
+                    break
+            if not matched:
+                results[b.beat_index] = []
+        return results
 
 
 def _setup_single_source(duration=100.0):
@@ -60,179 +69,144 @@ def test_classify_confidence_low():
     assert classify_confidence(0.0) == "low_confidence"
 
 
-# --- derive_keywords ---
+# --- build_full_subtitle_context ---
 
-def test_derive_keywords_drops_stopwords_and_short_words():
-    keywords = derive_keywords("He approaches the lighthouse and sees it.")
-    assert "the" not in keywords
-    assert "and" not in keywords
-    assert "approaches" in keywords
-    assert "lighthouse" in keywords
-
-
-def test_derive_keywords_keeps_capitalized_proper_nouns():
-    keywords = derive_keywords("Mara and Bram fly together.")
-    assert "mara" in keywords
-    assert "bram" in keywords
-
-
-def test_derive_keywords_deduplicates():
-    keywords = derive_keywords("Lighthouse lighthouse lighthouse everywhere.")
-    assert keywords.count("lighthouse") == 1
-
-
-def test_derive_keywords_respects_max():
-    long_narration = " ".join(f"Distinctword{i}" for i in range(20))
-    keywords = derive_keywords(long_narration, max_keywords=5)
-    assert len(keywords) <= 5
-
-
-# --- ensure_context_windows ---
-
-def test_ensure_context_windows_builds_once():
+def test_build_full_subtitle_context_includes_all_entries_with_timestamps():
     conn = _setup_single_source()
-    count1 = ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0)
-    assert count1 > 0
-    count2 = ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0)
-    assert count2 == 0  # already built, no-op
+    entries = db.get_subtitle_entries(conn, "source_001")
+    context = build_full_subtitle_context(entries)
+    assert "[10.0s]" in context
+    assert "Bram is trapped under the mast." in context
     conn.close()
 
 
-def test_ensure_context_windows_force_rebuild():
-    conn = _setup_single_source()
-    ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0)
-    count = ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0, force_rebuild=True)
-    assert count > 0
-    conn.close()
-
-
-# --- _select_context_windows fallback tiers ---
-
-def test_select_context_windows_keyword_match():
-    conn = _setup_single_source()
-    ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0)
-    windows, method = _select_context_windows(
-        conn, source_id="source_001", narration="Bram is trapped somewhere.",
-        beat_index=1, total_beats=1,
-    )
-    assert method == "keyword"
-    assert len(windows) >= 1
-
-
-def test_select_context_windows_falls_back_to_chronology():
-    conn = _setup_single_source(duration=100.0)
-    ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0)
-    # narration shares no keywords with the only subtitle line
-    windows, method = _select_context_windows(
-        conn, source_id="source_001", narration="Completely different unrelated words here.",
-        beat_index=1, total_beats=1,
-    )
-    assert method == "chronology"
-    assert len(windows) >= 1  # still returns something, never nothing
-
-
-def test_select_context_windows_no_windows_at_all():
+def test_build_full_subtitle_context_chronological_order():
+    entries_raw = [
+        SubtitleEntry(sequence=1, start=50.0, end=52.0, text="Later line."),
+        SubtitleEntry(sequence=2, start=5.0, end=7.0, text="Earlier line."),
+    ]
     conn = db.connect(":memory:")
     db.upsert_source(conn, source_id="source_001", name="A", video_path="/a.mp4", subtitles_path="/a.srt")
-    # no subtitle entries, no windows built
-    windows, method = _select_context_windows(
-        conn, source_id="source_001", narration="Anything.", beat_index=1, total_beats=1,
-    )
-    assert windows == []
-    assert method == "no_windows"
+    db.add_subtitle_entries(conn, source_id="source_001", entries=entries_raw)
+    entries = db.get_subtitle_entries(conn, "source_001")
+    context = build_full_subtitle_context(entries)
+    assert context.index("Earlier line.") < context.index("Later line.")
     conn.close()
 
 
-# --- sync_beat_against_source ---
+# --- sync_beats_against_one_source: the core request-count fix ---
 
-def test_sync_beat_against_source_matched():
+def test_sync_batches_all_beats_into_a_single_call():
+    """The headline fix: N beats against one source must be exactly ONE
+    provider call, not N calls."""
     conn = _setup_single_source()
-    ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0)
-    beats = db.replace_narration_beats(conn, ["Bram is trapped."])
+    beats = db.replace_narration_beats(conn, [
+        "Bram is trapped.", "Something else.", "A third beat.",
+    ])
     source = db.get_source(conn, "source_001")
 
     provider = FakeProvider(responses={
         "Bram": [SyncCandidate(start=10.0, end=13.0, confidence=0.9, reason="direct match")],
     })
 
-    outcome = sync_beat_against_source(
-        conn, provider, beat=beats[0], source=source,
-        provider_label="fake", model_label="v1", total_beats=1,
+    outcomes = sync_beats_against_one_source(
+        conn, provider, beats=beats, source=source,
+        provider_label="fake", model_label="v1",
     )
-    assert outcome.status == "matched"
-    assert outcome.candidate_count == 1
 
-    stored = db.get_search_candidates_for_beat(conn, beats[0].id)
-    assert len(stored) == 1
-    assert stored[0].status == "matched"
+    assert len(provider.batch_calls) == 1  # exactly one API call
+    assert provider.batch_calls[0][0] == "source_001"
+    assert set(provider.batch_calls[0][1]) == {1, 2, 3}  # all 3 beats in that one call
+    assert len(outcomes) == 3
     conn.close()
 
 
-def test_sync_beat_against_source_provider_error_isolated():
-    """A provider failure must be recorded, not raised - and must not
-    prevent the caller from continuing with other sources/beats."""
-    conn = _setup_single_source()
-    ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0)
-    beats = db.replace_narration_beats(conn, ["Anything."])
-    source = db.get_source(conn, "source_001")
+def test_sync_beats_against_sources_one_call_per_source_not_per_beat():
+    conn = db.connect(":memory:")
+    db.upsert_source(conn, source_id="source_001", name="A", video_path="/a.mp4", subtitles_path="/a.srt", duration=100.0)
+    db.upsert_source(conn, source_id="source_002", name="B", video_path="/b.mp4", subtitles_path="/b.srt", duration=100.0)
+    db.add_subtitle_entries(conn, source_id="source_001", entries=[
+        SubtitleEntry(sequence=1, start=10.0, end=13.0, text="Bram is trapped."),
+    ])
+    db.add_subtitle_entries(conn, source_id="source_002", entries=[
+        SubtitleEntry(sequence=1, start=50.0, end=53.0, text="Unrelated line."),
+    ])
+    db.replace_narration_beats(conn, ["Beat one.", "Beat two.", "Beat three.", "Beat four.", "Beat five."])
 
-    provider = FakeProvider(fail_for_source="source_001")
-    outcome = sync_beat_against_source(
-        conn, provider, beat=beats[0], source=source,
-        provider_label="fake", model_label="v1", total_beats=1,
-    )
-    assert outcome.status == "error"
-    assert outcome.error is not None
+    provider = FakeProvider(responses={
+        "one": [SyncCandidate(start=1.0, end=2.0, confidence=0.9, reason="x")],
+    })
+    outcomes = sync_beats_against_sources(conn, provider, provider_label="fake", model_label="v1")
 
-    runs = db.get_sync_runs_for_beat(conn, beats[0].id)
-    assert len(runs) == 1
-    assert runs[0]["status"] == "error"
-    assert runs[0]["error_message"] is not None
+    # 5 beats x 2 sources would be 10 calls the old way - must now be 2 (one per source)
+    assert len(provider.batch_calls) == 2
+    assert {c[0] for c in provider.batch_calls} == {"source_001", "source_002"}
+    for _, beat_indices in provider.batch_calls:
+        assert set(beat_indices) == {1, 2, 3, 4, 5}  # every beat in each source's single call
+    assert len(outcomes) == 10  # 5 beats x 2 sources worth of outcomes, from only 2 API calls
     conn.close()
 
 
-def test_sync_beat_against_source_unmatched_when_zero_candidates():
+# --- always-provide-a-best-effort-guess behavior ---
+
+def test_every_beat_gets_a_result_when_model_always_guesses():
+    """With the new prompt instructing the model to always guess, a
+    'weak but present' response should classify as low_confidence, not
+    leave the beat unmatched."""
     conn = _setup_single_source()
-    ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0)
-    beats = db.replace_narration_beats(conn, ["Nothing relevant here."])
-    source = db.get_source(conn, "source_001")
-
-    provider = FakeProvider(responses={})  # returns [] for everything
-    outcome = sync_beat_against_source(
-        conn, provider, beat=beats[0], source=source,
-        provider_label="fake", model_label="v1", total_beats=1,
-    )
-    assert outcome.status == "unmatched"
-    assert outcome.error is None  # honest empty result, not an error
-    conn.close()
-
-
-def test_sync_beat_against_source_rerun_replaces_not_accumulates():
-    conn = _setup_single_source()
-    ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0)
-    beats = db.replace_narration_beats(conn, ["Bram is trapped."])
+    beats = db.replace_narration_beats(conn, ["Something with no real match."])
     source = db.get_source(conn, "source_001")
 
     provider = FakeProvider(responses={
-        "Bram": [SyncCandidate(start=10.0, end=13.0, confidence=0.9, reason="match")],
+        "Something": [SyncCandidate(start=10.0, end=13.0, confidence=0.15, reason="best available guess")],
     })
-    sync_beat_against_source(conn, provider, beat=beats[0], source=source,
-                              provider_label="fake", model_label="v1", total_beats=1)
-    sync_beat_against_source(conn, provider, beat=beats[0], source=source,
-                              provider_label="fake", model_label="v1", total_beats=1)
-
-    stored = db.get_search_candidates_for_beat(conn, beats[0].id)
-    assert len(stored) == 1  # re-run replaced, didn't duplicate
-
-    # but the audit log DOES accumulate - two attempts, two rows
-    runs = db.get_sync_runs_for_beat(conn, beats[0].id)
-    assert len(runs) == 2
+    outcomes = sync_beats_against_one_source(
+        conn, provider, beats=beats, source=source, provider_label="fake", model_label="v1",
+    )
+    assert outcomes[0].status == "low_confidence"
+    assert outcomes[0].candidate_count == 1  # NOT unmatched - a weak guess was still recorded
     conn.close()
 
 
-# --- multi-source orchestration + isolation guarantee ---
+def test_genuinely_empty_response_still_classified_unmatched():
+    """If the model really does return nothing (e.g. empty subtitle
+    context), that must still be representable - 'unmatched' isn't
+    removed, just no longer the default outcome."""
+    conn = _setup_single_source()
+    beats = db.replace_narration_beats(conn, ["Nothing at all matches this."])
+    source = db.get_source(conn, "source_001")
 
-def test_sync_beats_against_sources_multi_source_isolation():
+    provider = FakeProvider(responses={})  # falls through to [] for everything
+    outcomes = sync_beats_against_one_source(
+        conn, provider, beats=beats, source=source, provider_label="fake", model_label="v1",
+    )
+    assert outcomes[0].status == "unmatched"
+    conn.close()
+
+
+# --- provider error isolation (still holds under batching) ---
+
+def test_provider_error_marks_every_beat_in_that_batch_as_error_not_crash():
+    conn = _setup_single_source()
+    beats = db.replace_narration_beats(conn, ["Beat one.", "Beat two."])
+    source = db.get_source(conn, "source_001")
+
+    provider = FakeProvider(fail_for_source="source_001")
+    outcomes = sync_beats_against_one_source(
+        conn, provider, beats=beats, source=source, provider_label="fake", model_label="v1",
+    )
+    assert len(outcomes) == 2
+    assert all(o.status == "error" for o in outcomes)
+    assert all(o.error is not None for o in outcomes)
+
+    for beat in beats:
+        runs = db.get_sync_runs_for_beat(conn, beat.id)
+        assert len(runs) == 1
+        assert runs[0]["status"] == "error"
+    conn.close()
+
+
+def test_multi_source_isolation_one_source_failing_does_not_affect_other():
     conn = db.connect(":memory:")
     db.upsert_source(conn, source_id="source_001", name="A", video_path="/a.mp4", subtitles_path="/a.srt", duration=100.0)
     db.upsert_source(conn, source_id="source_002", name="B", video_path="/b.mp4", subtitles_path="/b.srt", duration=100.0)
@@ -250,7 +224,7 @@ def test_sync_beats_against_sources_multi_source_isolation():
     )
     outcomes = sync_beats_against_sources(conn, provider, provider_label="fake", model_label="v1")
 
-    assert len(outcomes) == 2  # one outcome per source, batch didn't abort
+    assert len(outcomes) == 2
     s1 = next(o for o in outcomes if o.source_id == "source_001")
     s2 = next(o for o in outcomes if o.source_id == "source_002")
     assert s1.status == "matched"
@@ -261,11 +235,33 @@ def test_sync_beats_against_sources_multi_source_isolation():
     conn.close()
 
 
+# --- re-run replaces, not accumulates (still holds under batching) ---
+
+def test_rerun_replaces_candidates_not_accumulates():
+    conn = _setup_single_source()
+    beats = db.replace_narration_beats(conn, ["Bram is trapped."])
+    source = db.get_source(conn, "source_001")
+
+    provider = FakeProvider(responses={
+        "Bram": [SyncCandidate(start=10.0, end=13.0, confidence=0.9, reason="match")],
+    })
+    sync_beats_against_one_source(conn, provider, beats=beats, source=source, provider_label="fake", model_label="v1")
+    sync_beats_against_one_source(conn, provider, beats=beats, source=source, provider_label="fake", model_label="v1")
+
+    stored = db.get_search_candidates_for_beat(conn, beats[0].id)
+    assert len(stored) == 1  # re-run replaced, didn't duplicate
+
+    runs = db.get_sync_runs_for_beat(conn, beats[0].id)
+    assert len(runs) == 2  # audit log still accumulates across the two calls
+    conn.close()
+
+
+# --- determine_beats_to_sync (unchanged behavior) ---
+
 def test_determine_beats_to_sync_all():
     conn = db.connect(":memory:")
     db.replace_narration_beats(conn, ["A", "B", "C"])
-    beats = determine_beats_to_sync(conn, mode="all")
-    assert len(beats) == 3
+    assert len(determine_beats_to_sync(conn, mode="all")) == 3
     conn.close()
 
 
@@ -291,18 +287,39 @@ def test_determine_beats_to_sync_unknown_mode_raises():
 
 def test_sync_beats_against_sources_unmatched_only_skips_matched_beats():
     conn = _setup_single_source()
-    ensure_context_windows(conn, source_id="source_001", window_seconds=12.0, overlap_seconds=6.0)
     db.replace_narration_beats(conn, ["Bram is trapped.", "Nothing relevant."])
 
     provider = FakeProvider(responses={
         "Bram": [SyncCandidate(start=10.0, end=13.0, confidence=0.9, reason="match")],
     })
     sync_beats_against_sources(conn, provider, provider_label="fake", model_label="v1")
-    calls_after_first_run = len(provider.calls)
+    calls_after_first_run = len(provider.batch_calls)
 
     sync_beats_against_sources(conn, provider, provider_label="fake", model_label="v1", mode="unmatched-only")
-    new_calls = provider.calls[calls_after_first_run:]
+    new_calls = provider.batch_calls[calls_after_first_run:]
 
-    # only the unmatched beat should have been re-synced
-    assert all("Nothing relevant" in narration for narration, _ in new_calls)
+    # only the unmatched beat should have been in the re-sync's batch
+    assert len(new_calls) == 1
+    _, beat_indices = new_calls[0]
+    assert beat_indices == [2]  # only the "Nothing relevant" beat (index 2)
+    conn.close()
+
+
+def test_sync_beats_against_sources_no_sources_returns_empty():
+    conn = db.connect(":memory:")
+    db.replace_narration_beats(conn, ["A beat."])
+    provider = FakeProvider()
+    outcomes = sync_beats_against_sources(conn, provider, provider_label="fake", model_label="v1")
+    assert outcomes == []
+    assert len(provider.batch_calls) == 0
+    conn.close()
+
+
+def test_sync_beats_against_sources_no_beats_returns_empty():
+    conn = db.connect(":memory:")
+    db.upsert_source(conn, source_id="source_001", name="A", video_path="/a.mp4", subtitles_path="/a.srt")
+    provider = FakeProvider()
+    outcomes = sync_beats_against_sources(conn, provider, provider_label="fake", model_label="v1")
+    assert outcomes == []
+    assert len(provider.batch_calls) == 0
     conn.close()

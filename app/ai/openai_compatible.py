@@ -31,23 +31,28 @@ Rules:
   ["Mara wakes up in the lighthouse.", "She looks out the window at the storm."]
 """
 
-_SYNC_SYSTEM_PROMPT = """You are finding where a narration beat is best represented in a video source, using the source's subtitle context and (if given) its transcript.
+# Batched: ALL beats being synced this run are sent in ONE request per
+# source, instead of one request per beat - a deliberate request-count
+# optimization for rate-limited free tiers (see app/ai/provider.py).
+_SYNC_BATCH_SYSTEM_PROMPT = """You are finding where narration beats are best represented in ONE video source, using its full subtitle track and (if given) its transcript.
 
 You will be given:
-- NARRATION BEAT: one sentence/moment from a voiceover script.
-- SUBTITLE CONTEXT: timestamped lines from the source's subtitles (format: [seconds] text). These timestamps are ground truth - always accurate.
+- NARRATION BEATS: a numbered list of beats from a voiceover script. Each beat describes one moment/action.
+- SUBTITLE CONTEXT: the FULL timestamped subtitle track for this source (format: [seconds] text). These timestamps are ground truth - always accurate.
 - TRANSCRIPT EXCERPT (optional): screenplay/transcript text with NO timestamps. This is semantic evidence only - use it to understand what's happening, but derive every timestamp you return from the subtitle context, never from the transcript.
 
-Task: identify which time range(s) in the subtitle context best correspond to the narration beat. You may return zero candidates if nothing in the given context matches - that is a valid, honest answer, better than guessing.
+Task: for EVERY beat listed, identify the time range(s) in the subtitle context that best represent it.
+
+IMPORTANT - always provide your best guess: for every beat, return AT LEAST ONE candidate, even if the match is weak or uncertain. If nothing in the subtitle context is a strong match, pick the closest/most plausible moment you can find and give it an honestly LOW confidence score (for example 0.1 to 0.3) rather than returning an empty list. Only return zero candidates for a beat if the subtitle context has truly no usable content at all (e.g. it is empty). A low-confidence guess the user can review is more useful than nothing.
 
 Rules:
 - Every "start"/"end" you return MUST come from (or be tightly bounded by) timestamps that actually appear in SUBTITLE CONTEXT. Never invent a timestamp not grounded in the given context.
-- "confidence" is your own honest estimate from 0.0 to 1.0 of how well this range represents the beat.
-- "reason" is one short sentence explaining the match, referencing what you saw in the context.
-- Return at most 3 candidates, best first.
+- "confidence" is your own honest estimate from 0.0 to 1.0 of how well this range represents the beat. Be honest - a low score is expected and fine for a weak guess; just don't return nothing.
+- "reason" is one short sentence explaining the match (or explaining why it's your best available guess, if weak).
+- Return up to 3 candidates per beat, best (highest confidence) first.
+- You MUST include one entry in "results" for EVERY beat_index you were given, in the same order, even if its candidates list ends up short.
 - Respond with ONLY this JSON shape, no prose, no markdown fences:
-  {"candidates": [{"start": <seconds>, "end": <seconds>, "confidence": <0-1>, "reason": "<short sentence>"}, ...]}
-- If nothing matches: {"candidates": []}
+  {"results": [{"beat_index": 1, "candidates": [{"start": <seconds>, "end": <seconds>, "confidence": <0-1>, "reason": "<short sentence>"}, ...]}, ...]}
 """
 
 
@@ -58,7 +63,7 @@ class OpenAICompatibleProvider(AIProvider):
         base_url: str,
         model: str,
         api_key_env: str | None = None,
-        timeout: float = 60.0,
+        timeout: float = 120.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -91,8 +96,14 @@ class OpenAICompatibleProvider(AIProvider):
         raw_text = self._chat_completion(payload)
         return _parse_beats_response(raw_text)
 
-    def synchronize_beat(self, beat: Beat, source_context: SourceContext) -> list[SyncCandidate]:
-        user_content = f"NARRATION BEAT:\n{beat.narration}\n\n"
+    def synchronize_beats_batch(
+        self, beats: list[Beat], source_context: SourceContext
+    ) -> dict[int, list[SyncCandidate]]:
+        if not beats:
+            return {}
+
+        beats_block = "\n".join(f"{b.beat_index}. {b.narration}" for b in beats)
+        user_content = f"NARRATION BEATS:\n{beats_block}\n\n"
         user_content += f"SOURCE: {source_context.source_name} ({source_context.source_id})\n\n"
         user_content += f"SUBTITLE CONTEXT:\n{source_context.subtitle_context or '(none available)'}\n"
         if source_context.transcript_excerpt:
@@ -101,13 +112,13 @@ class OpenAICompatibleProvider(AIProvider):
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": _SYNC_SYSTEM_PROMPT},
+                {"role": "system", "content": _SYNC_BATCH_SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
             ],
             "temperature": 0.0,
         }
         raw_text = self._chat_completion(payload)
-        return _parse_sync_response(raw_text)
+        return _parse_sync_batch_response(raw_text)
 
     def _chat_completion(self, payload: dict) -> str:
         url = f"{self.base_url}/chat/completions"
@@ -161,46 +172,72 @@ def _parse_beats_response(raw_text: str) -> list[str]:
     return data
 
 
-def _parse_sync_response(raw_text: str) -> list[SyncCandidate]:
-    """Parse and STRICTLY validate the model's synchronize_beat response.
-    Per docs/ARCHITECTURE.md: malformed AI output must be rejected outright, not
-    repaired or guessed at. A genuinely empty candidates list is valid
-    (the model honestly found nothing); anything else wrong with the
-    shape is an AIProviderError, which app/sync/engine.py records as a
-    distinct 'error' status - never silently treated as 'no match'."""
+def _parse_candidate_dict(c: dict, *, context_label: str) -> SyncCandidate:
+    """Shared per-candidate strict validation, used by the batch parser
+    below. Malformed output must be rejected outright, not repaired or
+    guessed at."""
+    if not isinstance(c, dict):
+        raise AIProviderError(f"{context_label} must be an object, got: {type(c).__name__}")
+    for field in ("start", "end", "confidence", "reason"):
+        if field not in c:
+            raise AIProviderError(f"{context_label} missing required field {field!r}: {c!r}")
+
+    start, end, confidence, reason = c["start"], c["end"], c["confidence"], c["reason"]
+    if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+        raise AIProviderError(f"{context_label}.start/end must be numbers: {c!r}")
+    if end <= start:
+        raise AIProviderError(f"{context_label}.end must be > start: {c!r}")
+    if not isinstance(confidence, (int, float)) or not (0.0 <= confidence <= 1.0):
+        raise AIProviderError(f"{context_label}.confidence must be a number in [0,1]: {c!r}")
+    if not isinstance(reason, str) or not reason.strip():
+        raise AIProviderError(f"{context_label}.reason must be a non-empty string: {c!r}")
+
+    return SyncCandidate(start=float(start), end=float(end), confidence=float(confidence), reason=reason.strip())
+
+
+def _parse_sync_batch_response(raw_text: str) -> dict[int, list[SyncCandidate]]:
+    """Parse and STRICTLY validate the model's synchronize_beats_batch
+    response. Per docs/ARCHITECTURE.md: malformed AI output must be rejected
+    outright, not repaired or guessed at - this raises AIProviderError
+    for a structurally broken response (invalid JSON, wrong top-level
+    shape, a malformed candidate). It is intentionally lenient about
+    which beat_indices are PRESENT (a beat the model dropped from its
+    response is left out of the returned dict rather than failing the
+    whole batch - app/sync/engine.py treats a missing key as "zero
+    candidates for that beat" so one omission doesn't cost every other
+    beat in the same request its results)."""
     text = _strip_markdown_fence(raw_text)
     try:
         data = json.loads(text)
     except json.JSONDecodeError as e:
         raise AIProviderError(f"Model response was not valid JSON: {e}\nRaw: {raw_text!r}") from e
 
-    if not isinstance(data, dict) or "candidates" not in data:
-        raise AIProviderError(f"Expected {{'candidates': [...]}}, got: {data!r}")
+    if not isinstance(data, dict) or "results" not in data:
+        raise AIProviderError(f"Expected {{'results': [...]}}, got: {data!r}")
 
-    raw_candidates = data["candidates"]
-    if not isinstance(raw_candidates, list):
-        raise AIProviderError(f"'candidates' must be a list, got: {type(raw_candidates).__name__}")
+    raw_results = data["results"]
+    if not isinstance(raw_results, list):
+        raise AIProviderError(f"'results' must be a list, got: {type(raw_results).__name__}")
 
-    candidates = []
-    for i, c in enumerate(raw_candidates):
-        if not isinstance(c, dict):
-            raise AIProviderError(f"candidates[{i}] must be an object, got: {type(c).__name__}")
-        for field in ("start", "end", "confidence", "reason"):
-            if field not in c:
-                raise AIProviderError(f"candidates[{i}] missing required field {field!r}: {c!r}")
+    output: dict[int, list[SyncCandidate]] = {}
+    for i, entry in enumerate(raw_results):
+        if not isinstance(entry, dict):
+            raise AIProviderError(f"results[{i}] must be an object, got: {type(entry).__name__}")
+        if "beat_index" not in entry or "candidates" not in entry:
+            raise AIProviderError(f"results[{i}] missing 'beat_index' or 'candidates': {entry!r}")
 
-        start, end, confidence, reason = c["start"], c["end"], c["confidence"], c["reason"]
-        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
-            raise AIProviderError(f"candidates[{i}].start/end must be numbers: {c!r}")
-        if end <= start:
-            raise AIProviderError(f"candidates[{i}].end must be > start: {c!r}")
-        if not isinstance(confidence, (int, float)) or not (0.0 <= confidence <= 1.0):
-            raise AIProviderError(f"candidates[{i}].confidence must be a number in [0,1]: {c!r}")
-        if not isinstance(reason, str) or not reason.strip():
-            raise AIProviderError(f"candidates[{i}].reason must be a non-empty string: {c!r}")
+        beat_index = entry["beat_index"]
+        if not isinstance(beat_index, int):
+            raise AIProviderError(f"results[{i}].beat_index must be an integer: {entry!r}")
 
-        candidates.append(SyncCandidate(
-            start=float(start), end=float(end), confidence=float(confidence), reason=reason.strip(),
-        ))
+        raw_candidates = entry["candidates"]
+        if not isinstance(raw_candidates, list):
+            raise AIProviderError(f"results[{i}].candidates must be a list: {entry!r}")
 
-    return candidates
+        candidates = [
+            _parse_candidate_dict(c, context_label=f"results[{i}].candidates[{j}]")
+            for j, c in enumerate(raw_candidates)
+        ]
+        output[beat_index] = candidates
+
+    return output

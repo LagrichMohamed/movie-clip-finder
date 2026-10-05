@@ -164,7 +164,7 @@ def export_candidates_to_clips(
             relevant_start=relevant_range.start, relevant_end=relevant_range.end,
             export_start=export_range.start, export_end=export_range.end,
             confidence=c.confidence,
-            clip_file=str(Path("clips") / f"beat_{c.beat_id:03d}" / output_filename),
+            clip_file=(Path("clips") / f"beat_{c.beat_id:03d}" / output_filename).as_posix(),
         ))
 
     return result

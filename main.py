@@ -340,7 +340,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         beats = db.get_narration_beats(conn)
         print(f"Sources registered: {len(sources)}")
         for s in sources:
-            print(f"  {s.source_id}: {s.name}" + (f" (duration {s.duration:.0f}s)" if s.duration else ""))
+            print(f"  {s.id}: {s.name}" + (f" (duration {s.duration:.0f}s)" if s.duration else ""))
         print(f"Narration beats: {len(beats)}")
 
         if beats:
