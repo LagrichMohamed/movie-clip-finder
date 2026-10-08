@@ -306,3 +306,52 @@ def test_api_key_env_missing_raises():
 def test_api_key_env_none_returns_none():
     provider = OpenAICompatibleProvider(base_url="http://localhost:11434/v1", model="test-model")
     assert provider._api_key() is None
+
+
+def _capture_system_prompt(max_candidates=None):
+    provider = OpenAICompatibleProvider(base_url="http://localhost:11434/v1", model="test-model")
+    captured = {}
+
+    def fake_chat_completion(self, payload):
+        captured.update(payload)
+        return json.dumps({"results": [{"beat_index": 1, "candidates": []}]})
+
+    provider._chat_completion = fake_chat_completion.__get__(provider, OpenAICompatibleProvider)
+    beats = [Beat(beat_index=1, narration="x")]
+    context = SourceContext(source_id="source_001", source_name="X", subtitle_context="[1.0s] hi")
+    if max_candidates is None:
+        provider.synchronize_beats_batch(beats, context)
+    else:
+        provider.synchronize_beats_batch(beats, context, max_candidates_per_beat=max_candidates)
+    return captured["messages"][0]["content"]
+
+
+def test_system_prompt_tells_model_how_many_candidates_to_return():
+    prompt = _capture_system_prompt(5)
+    assert "up to 5 candidates per beat" in prompt
+    assert "__MAX_CANDIDATES__" not in prompt
+
+
+def test_system_prompt_defaults_to_three_candidates():
+    assert "up to 3 candidates per beat" in _capture_system_prompt()
+
+
+def test_system_prompt_tells_model_not_to_overlap_footage():
+    prompt = _capture_system_prompt()
+    assert "DISTINCT FOOTAGE" in prompt
+    assert "must overlap" not in prompt  # sanity: the rule is a prohibition
+    assert "no two candidates may overlap" in prompt
+    assert "different beats" in prompt
+
+
+def test_synchronize_beats_batch_rejects_zero_max_candidates():
+    provider = OpenAICompatibleProvider(base_url="http://localhost:11434/v1", model="test-model")
+    try:
+        provider.synchronize_beats_batch(
+            [Beat(beat_index=1, narration="x")],
+            SourceContext(source_id="s", source_name="S", subtitle_context=""),
+            max_candidates_per_beat=0,
+        )
+        assert False, "expected ValueError"
+    except ValueError:
+        pass

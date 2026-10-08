@@ -24,7 +24,7 @@ class FakeProvider(AIProvider):
     def create_beats(self, narration):
         return [narration]
 
-    def synchronize_beats_batch(self, beats, source_context):
+    def synchronize_beats_batch(self, beats, source_context, max_candidates_per_beat=3):
         self.batch_calls.append((source_context.source_id, [b.beat_index for b in beats]))
         if self.fail_for_source and source_context.source_id == self.fail_for_source:
             raise AIProviderError(f"simulated failure for {source_context.source_id}")
@@ -322,4 +322,107 @@ def test_sync_beats_against_sources_no_beats_returns_empty():
     outcomes = sync_beats_against_sources(conn, provider, provider_label="fake", model_label="v1")
     assert outcomes == []
     assert len(provider.batch_calls) == 0
+    conn.close()
+
+
+# --- candidates_per_beat setting + overlap resolution inside the engine ---
+
+class ScriptedProvider(AIProvider):
+    """Returns exactly what it was given per beat_index, and records the
+    max_candidates_per_beat the engine asked for."""
+    def __init__(self, per_beat):
+        self.per_beat = per_beat
+        self.requested = []
+
+    def create_beats(self, narration):
+        return [narration]
+
+    def synchronize_beats_batch(self, beats, source_context, max_candidates_per_beat=3):
+        self.requested.append(max_candidates_per_beat)
+        return {b.beat_index: list(self.per_beat.get(b.beat_index, [])) for b in beats}
+
+
+def _cand(start, end, confidence, reason="r"):
+    return SyncCandidate(start=start, end=end, confidence=confidence, reason=reason)
+
+
+def test_candidates_per_beat_caps_stored_candidates_keeping_the_best():
+    conn = _setup_single_source()
+    beats = db.replace_narration_beats(conn, ["One beat."])
+    source = db.get_source(conn, "source_001")
+    provider = ScriptedProvider({1: [
+        _cand(0, 3, 0.2), _cand(10, 13, 0.9), _cand(20, 23, 0.6), _cand(30, 33, 0.4), _cand(40, 43, 0.3),
+    ]})
+    sync_beats_against_one_source(conn, provider, beats=beats, source=source,
+                                  provider_label="f", model_label="m", candidates_per_beat=2)
+    stored = db.get_search_candidates_for_beat(conn, beats[0].id)
+    assert [c.confidence for c in stored] == [0.9, 0.6]
+    conn.close()
+
+
+def test_engine_asks_model_for_extra_candidates_as_overlap_headroom():
+    conn = _setup_single_source()
+    beats = db.replace_narration_beats(conn, ["One beat."])
+    source = db.get_source(conn, "source_001")
+    provider = ScriptedProvider({1: [_cand(0, 3, 0.9)]})
+    sync_beats_against_one_source(conn, provider, beats=beats, source=source,
+                                  provider_label="f", model_label="m", candidates_per_beat=2)
+    assert provider.requested == [4]  # 2 wanted + 2 headroom
+    conn.close()
+
+
+def test_default_candidates_per_beat_is_three():
+    conn = _setup_single_source()
+    beats = db.replace_narration_beats(conn, ["One beat."])
+    source = db.get_source(conn, "source_001")
+    provider = ScriptedProvider({1: [_cand(i * 10, i * 10 + 3, 0.9 - i * 0.1) for i in range(5)]})
+    sync_beats_against_one_source(conn, provider, beats=beats, source=source,
+                                  provider_label="f", model_label="m")
+    assert len(db.get_search_candidates_for_beat(conn, beats[0].id)) == 3
+    conn.close()
+
+
+def test_engine_resolves_overlap_between_beats_stronger_match_keeps_footage():
+    conn = _setup_single_source()
+    beats = db.replace_narration_beats(conn, ["Beat one.", "Beat two."])
+    source = db.get_source(conn, "source_001")
+    provider = ScriptedProvider({
+        1: [_cand(10, 15, 0.5), _cand(60, 65, 0.4)],   # overlaps beat 2's strong match
+        2: [_cand(12, 18, 0.95)],
+    })
+    sync_beats_against_one_source(conn, provider, beats=beats, source=source,
+                                  provider_label="f", model_label="m", candidates_per_beat=1)
+    b1 = db.get_search_candidates_for_beat(conn, beats[0].id)
+    b2 = db.get_search_candidates_for_beat(conn, beats[1].id)
+    assert [(c.start, c.end) for c in b2] == [(12, 18)]
+    assert [(c.start, c.end) for c in b1] == [(60, 65)]   # switched to a different candidate
+    conn.close()
+
+
+def test_every_beat_still_gets_a_candidate_when_all_footage_collides():
+    conn = _setup_single_source()
+    beats = db.replace_narration_beats(conn, ["Beat one.", "Beat two."])
+    source = db.get_source(conn, "source_001")
+    provider = ScriptedProvider({1: [_cand(10, 20, 0.9)], 2: [_cand(10, 20, 0.8)]})
+    outcomes = sync_beats_against_one_source(conn, provider, beats=beats, source=source,
+                                             provider_label="f", model_label="m")
+    assert all(o.candidate_count >= 1 for o in outcomes)
+    conn.close()
+
+
+def test_partial_resync_does_not_collide_with_other_beats_existing_clips():
+    conn = _setup_single_source()
+    beats = db.replace_narration_beats(conn, ["Beat one.", "Beat two."])
+    source = db.get_source(conn, "source_001")
+
+    first = ScriptedProvider({1: [_cand(10, 15, 0.9)], 2: [_cand(40, 45, 0.2)]})
+    sync_beats_against_one_source(conn, first, beats=beats, source=source, provider_label="f", model_label="m")
+
+    # Re-sync ONLY beat 2; the model now (wrongly) offers footage beat 1 already holds.
+    second = ScriptedProvider({2: [_cand(11, 16, 0.9), _cand(70, 75, 0.5)]})
+    sync_beats_against_one_source(conn, second, beats=[beats[1]], source=source,
+                                  provider_label="f", model_label="m", candidates_per_beat=1)
+
+    assert [(c.start, c.end) for c in db.get_search_candidates_for_beat(conn, beats[0].id)] == [(10, 15)]
+    assert [(c.start, c.end) for c in db.get_search_candidates_for_beat(conn, beats[1].id)] == [(70, 75)]
     conn.close()

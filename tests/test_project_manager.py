@@ -210,3 +210,11 @@ def test_find_single_file_ambiguous_raises():
             assert False, "expected ProjectFileError"
         except ProjectFileError as e:
             assert "Multiple" in str(e)
+
+
+def test_default_project_config_has_candidates_per_beat_setting():
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = create_project(tmp, "proj")
+        config = read_project_config(paths)
+        assert config["sync"]["candidates_per_beat"] == 3
+        assert config["sync"]["min_clip_seconds"] == 1.5

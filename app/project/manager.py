@@ -55,6 +55,7 @@ _DEFAULT_PROJECT_CONFIG = {
     "provider": {"preset": "gemini", "api_key_env": "GEMINI_API_KEY"},
     "extraction": {"padding_before": 1.0, "padding_after": 1.0, "mode": "accurate"},
     "context": {"window_seconds": 12, "overlap_seconds": 6},
+    "sync": {"candidates_per_beat": 3, "min_clip_seconds": 1.5},
 }
 
 _README_TEMPLATE = """\

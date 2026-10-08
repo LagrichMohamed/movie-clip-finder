@@ -93,11 +93,15 @@ class AIProvider(ABC):
 
     @abstractmethod
     def synchronize_beats_batch(
-        self, beats: list[Beat], source_context: SourceContext
+        self, beats: list[Beat], source_context: SourceContext,
+        max_candidates_per_beat: int = 3,
     ) -> dict[int, list[SyncCandidate]]:
         """Given ALL beats being synced this run and the textual context
         for ONE source, return every beat's candidates in a single
-        request: {beat_index: [candidates]}. A beat_index the model
+        request: {beat_index: [candidates]}. At most max_candidates_per_beat
+        per beat, and no two candidates (same beat or different beats) may
+        overlap in time - callers enforce this regardless
+        (app/sync/overlap.py), but providers are told to avoid it up front. A beat_index the model
         omitted from its response is the caller's responsibility to
         default to an empty list for - this method itself only raises
         AIProviderError for a genuinely malformed/unusable response

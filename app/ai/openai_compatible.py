@@ -49,11 +49,16 @@ Rules:
 - Every "start"/"end" you return MUST come from (or be tightly bounded by) timestamps that actually appear in SUBTITLE CONTEXT. Never invent a timestamp not grounded in the given context.
 - "confidence" is your own honest estimate from 0.0 to 1.0 of how well this range represents the beat. Be honest - a low score is expected and fine for a weak guess; just don't return nothing.
 - "reason" is one short sentence explaining the match (or explaining why it's your best available guess, if weak).
-- Return up to 3 candidates per beat, best (highest confidence) first.
+- Return up to __MAX_CANDIDATES__ candidates per beat, best (highest confidence) first.
+- DISTINCT FOOTAGE: no two candidates may overlap in time - not within the same beat, and not across different beats. The final video must never show the same footage twice. If two beats seem to match the same moment, give that moment to the beat it fits best, and give the other beat a DIFFERENT moment (its next best option). Candidate ranges for different beats must be separate stretches of the timeline.
 - You MUST include one entry in "results" for EVERY beat_index you were given, in the same order, even if its candidates list ends up short.
 - Respond with ONLY this JSON shape, no prose, no markdown fences:
   {"results": [{"beat_index": 1, "candidates": [{"start": <seconds>, "end": <seconds>, "confidence": <0-1>, "reason": "<short sentence>"}, ...]}, ...]}
 """
+
+
+def _build_sync_batch_system_prompt(max_candidates: int) -> str:
+    return _SYNC_BATCH_SYSTEM_PROMPT.replace("__MAX_CANDIDATES__", str(max_candidates))
 
 
 class OpenAICompatibleProvider(AIProvider):
@@ -97,10 +102,13 @@ class OpenAICompatibleProvider(AIProvider):
         return _parse_beats_response(raw_text)
 
     def synchronize_beats_batch(
-        self, beats: list[Beat], source_context: SourceContext
+        self, beats: list[Beat], source_context: SourceContext,
+        max_candidates_per_beat: int = 3,
     ) -> dict[int, list[SyncCandidate]]:
         if not beats:
             return {}
+        if max_candidates_per_beat < 1:
+            raise ValueError("max_candidates_per_beat must be >= 1")
 
         beats_block = "\n".join(f"{b.beat_index}. {b.narration}" for b in beats)
         user_content = f"NARRATION BEATS:\n{beats_block}\n\n"
@@ -112,7 +120,7 @@ class OpenAICompatibleProvider(AIProvider):
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": _SYNC_BATCH_SYSTEM_PROMPT},
+                {"role": "system", "content": _build_sync_batch_system_prompt(max_candidates_per_beat)},
                 {"role": "user", "content": user_content},
             ],
             "temperature": 0.0,

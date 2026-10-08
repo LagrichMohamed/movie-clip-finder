@@ -33,6 +33,15 @@ from dataclasses import dataclass
 from app.ai.provider import AIProvider, AIProviderError, Beat as AIBeat, SourceContext, SyncCandidate
 from app.database import db
 from app.sync.context import build_context_windows  # kept for optional future use; not on the batched path
+from app.sync.overlap import resolve_overlaps
+
+DEFAULT_CANDIDATES_PER_BEAT = 3
+DEFAULT_MIN_CLIP_SECONDS = 1.5
+# Ask the model for a few more than the project wants, so overlap
+# resolution has alternates to fall back on; the final list is cut to the
+# project's candidates_per_beat.
+EXTRA_REQUESTED_CANDIDATES = 2
+MAX_REQUESTED_CANDIDATES = 10
 
 MATCHED_THRESHOLD = 0.75
 PARTIAL_THRESHOLD = 0.4
@@ -99,6 +108,8 @@ def sync_beats_against_one_source(
     source,       # db.SourceRecord
     provider_label: str,
     model_label: str,
+    candidates_per_beat: int = DEFAULT_CANDIDATES_PER_BEAT,
+    min_clip_seconds: float = DEFAULT_MIN_CLIP_SECONDS,
 ) -> list[SyncOutcome]:
     """Synchronize ALL given beats against ONE source in a SINGLE AI
     request. Never raises - a provider failure is caught once and applied
@@ -119,8 +130,11 @@ def sync_beats_against_one_source(
         subtitle_context=subtitle_context, transcript_excerpt=transcript_excerpt,
     )
 
+    requested = min(candidates_per_beat + EXTRA_REQUESTED_CANDIDATES, MAX_REQUESTED_CANDIDATES)
     try:
-        batch_results: dict[int, list[SyncCandidate]] = provider.synchronize_beats_batch(ai_beats, source_context)
+        batch_results: dict[int, list[SyncCandidate]] = provider.synchronize_beats_batch(
+            ai_beats, source_context, max_candidates_per_beat=requested,
+        )
     except AIProviderError as e:
         outcomes = []
         for beat in beats:
@@ -133,9 +147,22 @@ def sync_beats_against_one_source(
                                          candidate_count=0, error=str(e)))
         return outcomes
 
+    # Enforce "footage appears once" ourselves - the prompt asks the model
+    # to avoid overlaps, but this never relies on it. Beats NOT in this run
+    # keep their existing clips, so their ranges count as already claimed.
+    in_run_ids = {b.id for b in beats}
+    pre_claimed = [
+        (c.start, c.end) for c in db.get_all_search_candidates(conn)
+        if c.source_id == source.id and c.beat_id not in in_run_ids
+    ]
+    resolved = resolve_overlaps(
+        {b.beat_index: list(batch_results.get(b.beat_index, [])) for b in beats},
+        max_per_beat=candidates_per_beat, min_clip_seconds=min_clip_seconds, pre_claimed=pre_claimed,
+    )
+
     outcomes = []
     for beat in beats:
-        raw_candidates = batch_results.get(beat.beat_index, [])
+        raw_candidates = resolved.get(beat.beat_index, [])
         classified = [
             SyncCandidate(start=c.start, end=c.end, confidence=c.confidence, reason=c.reason,
                            status=classify_confidence(c.confidence))
@@ -189,6 +216,8 @@ def sync_beats_against_sources(
     beat_id: int | None = None,
     window_seconds: float = 12.0,
     overlap_seconds: float = 6.0,
+    candidates_per_beat: int = DEFAULT_CANDIDATES_PER_BEAT,
+    min_clip_seconds: float = DEFAULT_MIN_CLIP_SECONDS,
 ) -> list[SyncOutcome]:
     """Top-level entry point: syncs the selected beats against every
     registered source, making exactly ONE AI request per source
@@ -206,5 +235,6 @@ def sync_beats_against_sources(
         outcomes.extend(sync_beats_against_one_source(
             conn, provider, beats=beats, source=source,
             provider_label=provider_label, model_label=model_label,
+            candidates_per_beat=candidates_per_beat, min_clip_seconds=min_clip_seconds,
         ))
     return outcomes
