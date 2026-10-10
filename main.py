@@ -252,6 +252,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
     window_seconds = args.window_seconds if args.window_seconds is not None else context_cfg.get("window_seconds", 12.0)
     overlap_seconds = args.overlap_seconds if args.overlap_seconds is not None else context_cfg.get("overlap_seconds", 6.0)
 
+    sync_cfg = config.get("sync", {})
+    candidates_per_beat = args.candidates_per_beat if args.candidates_per_beat is not None else sync_cfg.get("candidates_per_beat", 3)
+    min_clip_seconds = sync_cfg.get("min_clip_seconds", 1.5)
+    if not isinstance(candidates_per_beat, int) or isinstance(candidates_per_beat, bool) or candidates_per_beat < 1:
+        print(f"ERROR: candidates_per_beat must be a whole number >= 1, got {candidates_per_beat!r}", file=sys.stderr)
+        return 1
+
     with db.open_db(paths.db_path) as conn:
         sources = db.list_sources(conn)
         if not sources:
@@ -278,11 +285,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 return 1
             beat_id = all_beats[args.beat - 1].id
 
-        print(f"Synchronizing against {len(sources)} source(s), mode={args.mode}...")
+        print(f"Synchronizing against {len(sources)} source(s), mode={args.mode}, "
+              f"up to {candidates_per_beat} candidate(s) per beat per source...")
         outcomes = sync_beats_against_sources(
             conn, provider, provider_label=provider_label, model_label=model_label,
             mode=args.mode, beat_id=beat_id,
             window_seconds=window_seconds, overlap_seconds=overlap_seconds,
+            candidates_per_beat=candidates_per_beat, min_clip_seconds=min_clip_seconds,
         )
 
         for o in outcomes:
@@ -416,6 +425,10 @@ def cmd_project_extract(args: argparse.Namespace) -> int:
             print("ERROR: no narration beats. Run `narration set` then `sync` first.", file=sys.stderr)
             return 1
 
+        if args.top is not None and args.top < 1:
+            print("ERROR: --top must be at least 1", file=sys.stderr)
+            return 1
+
         beats = all_beats
         if args.beat is not None:
             if not (1 <= args.beat <= len(all_beats)):
@@ -425,20 +438,29 @@ def cmd_project_extract(args: argparse.Namespace) -> int:
 
         to_export = []
         for beat in beats:
-            candidates = db.get_search_candidates_for_beat(conn, beat.id)
+            # Already sorted best-confidence-first across ALL sources.
+            candidates = [
+                c for c in db.get_search_candidates_for_beat(conn, beat.id)
+                if c.status not in ("unmatched", "error")
+            ]
+            if args.top is not None:
+                candidates = candidates[:args.top]
             per_source_index = {}
             for c in candidates:
-                if c.status in ("unmatched", "error"):
-                    continue
                 source = db.get_source(conn, c.source_id)
                 if source is None:
                     continue
                 per_source_index[c.source_id] = per_source_index.get(c.source_id, 0) + 1
+                # Candidates are stored in subtitle time; an applied sync-offset
+                # (`sync-offset --apply`) shifts them onto the video's timeline.
+                offset = source.subtitle_offset or 0.0
+                start = max(0.0, c.start + offset)
+                end = max(start, c.end + offset)
                 to_export.append(CandidateToExport(
                     beat_id=beat.beat_index, narration=beat.narration, source_id=c.source_id,
                     video_path=source.video_path, source_duration=source.duration,
                     candidate_index=per_source_index[c.source_id],
-                    relevant_start=c.start, relevant_end=c.end, confidence=c.confidence,
+                    relevant_start=start, relevant_end=end, confidence=c.confidence,
                 ))
 
         if not to_export:
@@ -501,6 +523,18 @@ def cmd_config(args: argparse.Namespace) -> int:
         changed = True
     if args.mode is not None:
         config.setdefault("extraction", {})["mode"] = args.mode
+        changed = True
+    if args.candidates_per_beat is not None:
+        if args.candidates_per_beat < 1:
+            print("ERROR: --candidates-per-beat must be at least 1", file=sys.stderr)
+            return 1
+        config.setdefault("sync", {})["candidates_per_beat"] = args.candidates_per_beat
+        changed = True
+    if args.min_clip_seconds is not None:
+        if args.min_clip_seconds <= 0:
+            print("ERROR: --min-clip-seconds must be greater than 0", file=sys.stderr)
+            return 1
+        config.setdefault("sync", {})["min_clip_seconds"] = args.min_clip_seconds
         changed = True
     if args.window_seconds is not None:
         config.setdefault("context", {})["window_seconds"] = args.window_seconds
@@ -664,6 +698,7 @@ Movie Clip Finder
             ns.window_seconds = None
             ns.overlap_seconds = None
             ns.regenerate_beats = False
+            ns.candidates_per_beat = None
             cmd_sync(ns)
         elif choice == "6":
             cmd_check_match(ns)
@@ -676,6 +711,7 @@ Movie Clip Finder
             cmd_inspect(ns)
         elif choice == "8":
             ns.beat = None
+            ns.top = None
             ns.padding_before = None
             ns.padding_after = None
             ns.mode = None
@@ -685,6 +721,9 @@ Movie Clip Finder
         elif choice == "9":
             ns.provider_preset = input("Provider preset (blank to skip): ").strip() or None
             ns.api_key_env = input("API key env var (blank to skip): ").strip() or None
+            cpb = input("Candidates per beat (blank to skip): ").strip()
+            ns.candidates_per_beat = int(cpb) if cpb.isdigit() else None
+            ns.min_clip_seconds = None
             ns.padding_before = None
             ns.padding_after = None
             ns.mode = None
@@ -753,6 +792,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_provider_args(p_sync)
     p_sync.add_argument("--mode", choices=["all", "unmatched-only", "low-confidence-only"], default="all")
     p_sync.add_argument("--beat", type=int, default=None, help="Sync only this beat number (1-based), ignoring --mode")
+    p_sync.add_argument("--candidates-per-beat", type=int, default=None, help="Candidates to keep per beat per source (default: project setting, initially 3)")
     p_sync.add_argument("--window-seconds", type=float, default=None)
     p_sync.add_argument("--overlap-seconds", type=float, default=None)
     p_sync.add_argument("--regenerate-beats", action="store_true", help="Force re-generating beats from narration even if beats already exist (clears prior sync results)")
@@ -774,6 +814,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_extract = sub.add_parser("extract", help="Export clips for synchronized candidates")
     _add_project_args(p_extract)
     p_extract.add_argument("--beat", type=int, default=None, help="Export only this beat number")
+    p_extract.add_argument("--top", type=int, default=None, help="Keep only the N highest-confidence candidates per beat (across all sources). Default: export every candidate.")
     p_extract.add_argument("--padding-before", type=float, default=None)
     p_extract.add_argument("--padding-after", type=float, default=None)
     p_extract.add_argument("--mode", choices=["fast", "accurate"], default=None)
@@ -788,6 +829,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_config.add_argument("--padding-before", type=float, default=None)
     p_config.add_argument("--padding-after", type=float, default=None)
     p_config.add_argument("--mode", choices=["fast", "accurate"], default=None)
+    p_config.add_argument("--candidates-per-beat", type=int, default=None, help="How many candidates to keep for each beat (per source)")
+    p_config.add_argument("--min-clip-seconds", type=float, default=None, help="Shortest clip worth keeping when trimming overlapping footage")
     p_config.add_argument("--window-seconds", type=float, default=None)
     p_config.add_argument("--overlap-seconds", type=float, default=None)
     p_config.set_defaults(func=cmd_config)
