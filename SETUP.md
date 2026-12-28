@@ -1,13 +1,6 @@
-# SETUP.md — Getting Movie Clip Finder Running (Multi-Source Redesign)
+# Setup guide
 
-This is a complete, start-to-finish guide for the current (multi-source,
-AI-driven synchronization) version of the project — see `docs/ARCHITECTURE.md`
-for the full design and `docs/ARCHITECTURE.md` for implementation notes.
-
-**This redesign replaced the earlier single-movie version entirely — there
-is no migration path from old projects.** If you have a project made with
-an earlier version of this tool, it will not work with this version;
-create a new project as described below.
+Installation, every command, settings and troubleshooting.
 
 ---
 
@@ -15,7 +8,7 @@ create a new project as described below.
 
 | Requirement | Why | Notes |
 |---|---|---|
-| Python 3.11+ | Runs the whole application | Tested on 3.12 |
+| Python 3.11+ | Runs the whole application | Tested on 3.12 and 3.13 |
 | FFmpeg + ffprobe | Clip extraction and video probing | Must be on PATH |
 | A free AI provider account | Narration beat-splitting + synchronization | Gemini recommended (free tier, OpenAI-compatible API) |
 | opencv-python + numpy | *Optional* — only for the standalone scene-detector utility, not wired into the main pipeline | `pip install -e ".[scenes]"` if you want it |
@@ -56,7 +49,13 @@ sudo apt install python3 python3-venv ffmpeg   # Debian/Ubuntu
 
 ## 3. Get the project and install it
 
-Unzip the project into a working folder, then from inside it:
+```bash
+git clone https://github.com/LagrichMohamed/movie-clip-finder.git
+cd movie-clip-finder
+```
+
+The tool runs as it is. A virtual environment is only needed for the tests
+and the optional extras:
 
 ### Windows (PowerShell)
 ```powershell
@@ -87,8 +86,7 @@ pip install -e ".[scenes]"
 
 ## 4. Get a free AI provider API key
 
-The project is built around free hosted APIs first (local models are
-supported but intentionally secondary — see `app/ai/presets.py`).
+The tool is built around free hosted APIs. Local models work too.
 
 ### Recommended: Google Gemini (free tier, chat + embeddings + vision)
 1. Go to https://aistudio.google.com/apikey and create a free API key.
@@ -96,7 +94,7 @@ supported but intentionally secondary — see `app/ai/presets.py`).
    - Windows (persists across terminals): `setx GEMINI_API_KEY "your-key-here"` then open a **new** terminal.
    - macOS/Linux: `export GEMINI_API_KEY=your-key-here` (add to your shell profile to persist it).
 3. Use `--preset gemini` on any command that needs AI (or set it once via
-   `config`, see step 8 below).
+   `config`, see section 9).
 
 ### Alternative: Groq (free tier, chat only — fast inference)
 ```bash
@@ -105,7 +103,7 @@ supported but intentionally secondary — see `app/ai/presets.py`).
 ```
 Use `--preset groq`. Groq has no embedding model in this project's
 preset list — not needed for the current pipeline, which doesn't require
-embeddings (see `docs/ARCHITECTURE.md`'s "Redesign" section).
+embeddings.
 
 ### Optional / lowest priority: local Ollama
 Only if you have hardware that can run local models. Install from
@@ -120,13 +118,13 @@ https://ollama.com, `ollama pull llama3.1`, then use `--preset ollama`
 pytest tests/ -v
 ```
 
-Expect everything to pass except nothing — a few test files use `print("SKIP ...")`
-and return early if `ffmpeg`/`ffprobe` aren't on PATH, rather than failing;
-if you installed FFmpeg per step 2, those run for real too.
+Everything should pass. Tests that need FFmpeg or OpenCV skip themselves if it
+isn't installed.
 
-**Please run this and send me the output** (or better, use the full
-verification script in step 9, which captures this plus a real end-to-end
-run into one report file).
+For a full check, run `python verify_installation.py`. It runs the tests, builds
+a small project from generated video, and writes the result to
+`verification_report.txt`. If you have a problem, attach that file to your issue
+(look through it first: it contains folder paths from your computer).
 
 ---
 
@@ -160,51 +158,51 @@ keep your source movies wherever they already are.
 
 ```bash
 # 1. Create the project
-python main.py project create lighthouse_short_001
+python main.py project create lighthouse_short
 
 # 2. Register one or more video sources (repeat per source)
-python main.py source add --project lighthouse_short_001 \
-    --video "C:\movies\The Last Lighthouse.mkv" \
-    --subtitles "C:\movies\httyd.en.srt" \
+python main.py source add --project lighthouse_short \
+    --video "C:\films\The Last Lighthouse.mkv" \
+    --subtitles "C:\films\lighthouse.en.srt" \
     --name "The Last Lighthouse"
 
-python main.py source add --project lighthouse_short_001 \
-    --video "C:\movies\The Last Lighthouse 2.mkv" \
-    --subtitles "C:\movies\httyd2.en.srt" \
-    --transcript "C:\movies\httyd2_script.txt" \
-    --name "The Last Lighthouse 2"
+python main.py source add --project lighthouse_short \
+    --video "C:\films\Harbour Lights.mkv" \
+    --subtitles "C:\films\harbour.en.srt" \
+    --transcript "C:\films\harbour_script.txt" \
+    --name "Harbour Lights"
 
 # List what's registered
-python main.py source list --project lighthouse_short_001
+python main.py source list --project lighthouse_short
 
 # 3. Set your narration script
-python main.py narration set --project lighthouse_short_001 my_script.txt
+python main.py narration set --project lighthouse_short my_script.txt
 
 # 4. Synchronize: generates beats (first run only, unless --regenerate-beats)
 #    and finds timestamp candidates in every registered source
-python main.py sync --project lighthouse_short_001 --preset gemini
+python main.py sync --project lighthouse_short --preset gemini
 
 # 5. Check how it went
-python main.py check-match --project lighthouse_short_001
-python main.py status --project lighthouse_short_001
+python main.py check-match --project lighthouse_short
+python main.py status --project lighthouse_short
 
 # Debug one specific beat in detail (every candidate, every source, full
 # sync-attempt history):
-python main.py inspect --project lighthouse_short_001 --beat 3
+python main.py inspect --project lighthouse_short --beat 3
 
 # 6. Re-sync only what needs it (after fixing something, or trying a
 #    different/better model)
-python main.py sync --project lighthouse_short_001 --preset gemini --mode unmatched-only
-python main.py sync --project lighthouse_short_001 --preset gemini --mode low-confidence-only
+python main.py sync --project lighthouse_short --preset gemini --mode unmatched-only
+python main.py sync --project lighthouse_short --preset gemini --mode low-confidence-only
 
 # Re-sync just one beat
-python main.py sync --project lighthouse_short_001 --preset gemini --beat 3
+python main.py sync --project lighthouse_short --preset gemini --beat 3
 
 # 7. Export clips once you're happy with the matches
-python main.py extract --project lighthouse_short_001
+python main.py extract --project lighthouse_short
 
-# -> clips land in projects/lighthouse_short_001/clips/beat_NNN/source_NNN_candidate_NN.mp4
-# -> AND a flat copy of everything lands in projects/lighthouse_short_001/clips_all/
+# -> clips land in projects/lighthouse_short/clips/beat_NNN/source_NNN_candidate_NN.mp4
+# -> AND a flat copy of everything lands in projects/lighthouse_short/clips_all/
 #    for easy drag-and-drop into your editor
 # -> manifest.json at the project root records every clip's narration,
 #    source, timestamps, and confidence
@@ -271,7 +269,7 @@ python main.py extract --project my_project --top 1
 
 **Footage never repeats.** If two beats match the same stretch of the
 same video, one keeps it and the other switches to a different candidate.
-Gemini is told this in the prompt, and the code enforces it regardless,
+The model is told this in the prompt, and the code enforces it regardless,
 since the model won't always comply:
 
 - The more confident match keeps the footage. A weak guess never takes a
@@ -292,14 +290,14 @@ since the model won't always comply:
 
 ```bash
 # Show current project settings
-python main.py config --project lighthouse_short_001
+python main.py config --project lighthouse_short
 
 # Set your preferred provider once, so you don't need --preset on every command
-python main.py config --project lighthouse_short_001 --provider-preset gemini --api-key-env GEMINI_API_KEY
+python main.py config --project lighthouse_short --provider-preset gemini --api-key-env GEMINI_API_KEY
 
 # Adjust extraction and candidate defaults
-python main.py config --project lighthouse_short_001 --padding-before 1.5 --padding-after 1.5
-python main.py config --project lighthouse_short_001 --candidates-per-beat 3 --min-clip-seconds 1.5
+python main.py config --project lighthouse_short --padding-before 1.5 --padding-after 1.5
+python main.py config --project lighthouse_short --candidates-per-beat 3 --min-clip-seconds 1.5
 ```
 
 API keys are **never** written to `project.yaml` — only the *name* of the
@@ -311,10 +309,10 @@ environment variable to read the key from.
 
 ```bash
 # Dry run: just show what a correction would look like
-python main.py sync-offset --project lighthouse_short_001 --source source_001 --anchor "4362.5,4364.3"
+python main.py sync-offset --project lighthouse_short --source source_001 --anchor "4362.5,4364.3"
 
 # Apply it once confident (needs at least 2 anchors to also catch frame-rate drift)
-python main.py sync-offset --project lighthouse_short_001 --source source_001 \
+python main.py sync-offset --project lighthouse_short --source source_001 \
     --anchor "4362.5,4364.3" --anchor "18500.0,18502.1" --apply
 ```
 
@@ -336,24 +334,12 @@ python main.py
 python main.py extract-raw movie.mkv 00:41:12,300 00:41:18,700 clip.mp4
 
 # Keyword-search any .srt/.vtt file directly
-python main.py search-srt movie.srt Mara Bram
+python main.py search-srt movie.srt storm harbour
 ```
 
 ---
 
-## 13. Full verification script (recommended — minimizes back-and-forth)
-
-Rather than running commands one at a time and reporting results
-piecemeal, run the full verification script described in the project
-handoff notes. It runs the test suite, builds a real synthetic project
-end to end (synthetic video + subtitles, no real movie needed), and
-writes everything — pytest output, FFmpeg/ffprobe checks, the full CLI
-walkthrough, and any errors — into one `verification_report.txt` file.
-Send that one file back for review instead of pasting terminal output.
-
----
-
-## 14. Troubleshooting
+## 13. Troubleshooting
 
 | Symptom | Likely cause |
 |---|---|

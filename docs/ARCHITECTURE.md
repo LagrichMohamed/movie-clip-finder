@@ -1,8 +1,5 @@
 # Architecture
 
-Implements `docs/ARCHITECTURE.md`. The pre-redesign build log is archived in
-`docs/HISTORY_pre_redesign.md`.
-
 ## Flow
 
 ```
@@ -51,11 +48,11 @@ the CLI uses them.
 - **Batching.** Free tiers limit requests/day, not tokens, so all beats go in one
   request per source with the full subtitle track as context.
 - **Always a guess.** The prompt tells the model to return its best candidate
-  per beat with an honest low confidence rather than nothing. `unmatched` now
+  per beat with an honest low confidence rather than nothing. `unmatched`
   means "the source had no usable content", not "weak match". Validation of the
   response shape stays strict; a beat the model omits is treated as zero
   candidates for that beat only, not a failure of the batch.
-- **Overlaps.** Gemini is told footage must not repeat; `overlap.py` enforces it:
+- **Overlaps.** The model is told footage must not repeat; `overlap.py` enforces it:
   higher-confidence beat keeps the footage (ties: earlier beat), the other
   switches to a non-overlapping candidate; with no alternative the best
   candidate is trimmed to its non-overlapping part (>= `min_clip_seconds`), else
