@@ -1,14 +1,16 @@
 # Movie Clip Finder
 
-Finds the footage for a voiceover. Give it your script and a film with
-subtitles. It finds where each line of the script happens in the film, then
+Finds the footage for a voiceover. Give it your script and a video with
+subtitles. It finds where each line of the script happens in the video, then
 cuts those clips so you can drop them into your editor.
+
+It works on films, podcasts, interviews, lectures: any video with subtitles.
 
 ![Six script lines matched to moments in a film](docs/images/script-to-clips.png)
 
 <sub>The bundled example film. Your scores will vary with the AI model.</sub>
 
-[Watch the explainer (1 min)](docs/movie-clip-finder.mp4)
+[Watch the explainer (1 min, with music)](docs/movie-clip-finder.mp4)
 
 ## Try it
 
@@ -47,7 +49,12 @@ Running `python main.py` on its own opens a menu instead.
 
 ## Good to know
 
-- **Several films at once.** Add as many as you like. Every beat is checked
+- **Add a transcript for better matches.** It's optional. Subtitles only hold what
+  is said, while a transcript or screenplay can also say who is speaking and what
+  is happening. Add it with `--transcript file.txt` on `source add`.
+- **You need an AI key, and a free one is enough.** Get it from Google Gemini or
+  Groq. A local Ollama model needs no key.
+- **Several videos at once.** Add as many as you like. Every beat is checked
   against all of them.
 - **Easy on free quotas.** The first run costs one request for the script and one
   for each film, however long the script is.
@@ -55,8 +62,7 @@ Running `python main.py` on its own opens a menu instead.
   match to use.
 - **Your files stay on your computer.** Only the script and the subtitles (plus
   a transcript, if you add one) go to the AI provider. The video never does.
-- **Other providers.** Groq and a local Ollama model work too, or any API that
-  speaks the OpenAI format.
+- **Other providers.** Any API that speaks the OpenAI format works too.
 - **No Python packages to install.** It only uses the standard library.
 
 It works from subtitles, so it can't find a moment that nobody talks about. It
