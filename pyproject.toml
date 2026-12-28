@@ -1,13 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "movie-clip-finder"
-version = "0.1.0"
-description = "Finds candidate movie/TV footage matching an English voiceover script; leaves editing to the human."
+version = "1.0.0"
+description = "Finds the footage for a voiceover script: matches each line to film subtitles with AI and cuts the clips."
+readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mohamed Lagrich" }]
+keywords = ["video", "ffmpeg", "subtitles", "voiceover", "gemini", "cli"]
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/LagrichMohamed/movie-clip-finder"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 scenes = ["opencv-python>=4.5", "numpy>=1.24"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.database" = ["*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
